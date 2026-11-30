@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from urllib.parse import urlencode
+import secrets
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
@@ -8,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy import select
 
+from app.config import settings
 from app.database import get_db
 from karpy_platform.core.acl.models import User
 from karpy_platform.core.acl.routes import admin_capable
@@ -24,6 +26,11 @@ from karpy_platform.plugins.social_login.services.google import (
 )
 
 router = APIRouter()
+
+# Login-CSRF protection (RFC 6749 §10.12): the state Google returns must match the one stored in
+# this browser when the flow started; a callback link opened in another browser is dropped.
+STATE_COOKIE = "karpy_oauth_state"
+STATE_COOKIE_PATH = "/api/plugins/social_login/google"
 
 
 @router.get("/providers")
@@ -73,7 +80,11 @@ async def google_redirect(
     origin = str(request.base_url).rstrip("/")
     target = safe_return_to(return_to, origin)
     authorization_url = await create_google_flow(db, config, target)
-    return RedirectResponse(authorization_url, status_code=302)
+    response = RedirectResponse(authorization_url, status_code=302)
+    state = parse_qs(urlsplit(authorization_url).query)["state"][0]
+    response.set_cookie(STATE_COOKIE, state, max_age=600, httponly=True, secure=settings.secure_cookies,
+                        samesite="lax", path=STATE_COOKIE_PATH)
+    return response
 
 
 def _error_redirect(return_to: str, message: str) -> RedirectResponse:
@@ -83,6 +94,7 @@ def _error_redirect(return_to: str, message: str) -> RedirectResponse:
 
 @router.get("/google/callback")
 async def google_callback(
+    request: Request,
     state: str | None = None,
     code: str | None = None,
     error: str | None = None,
@@ -91,6 +103,8 @@ async def google_callback(
 ):
     if not state:
         raise HTTPException(400, "Missing OAuth state.")
+    if not secrets.compare_digest(state, request.cookies.get(STATE_COOKIE, "")):
+        raise HTTPException(403, "OAuth state does not match this browser.")
     flow = await consume_flow(db, state)
     if error:
         return _error_redirect(flow.return_to, error_description or "Google login was cancelled.")
